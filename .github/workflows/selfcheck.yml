@@ -1,0 +1,194 @@
+# The check of a Proving Ground goal, kept in one place and called by each goal's own workflow.
+#
+# It builds the goal inside the sandbox and judges the answers present with Lean's own judge. A goal's workflow
+# keeps what is the goal's: when the check runs, and which runs may cancel which. Everything else is here, so that a
+# correction is made once and a goal takes it by naming a newer commit of this repository.
+#
+# The goal's files that take part stay the goal's own: tools/build.sh (the sandbox) and tools/make_challenges.py
+# (the challenges and the list of jobs). The two tools that only a check runs come from this repository, at the
+# commit the caller names in `ref`: selfcheck_changed.py and unread_lean.py.
+#
+# The answers are shared out among `shards` jobs side by side. Each part builds the challenges and its own answers,
+# and judges those of its answers that need it; over all parts everything is built that a build of the whole goal
+# builds. Nothing here holds a secret, and the token can only read.
+name: selfcheck (shared)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit of this repository whose tools run. Give the same commit as after the @ in `uses`.
+        required: true
+        type: string
+      shards:
+        description: How many jobs the answers are shared out among, 1 to 16.
+        required: false
+        type: number
+        default: 1
+      full:
+        description: Judge every answer again, whatever earlier runs judged.
+        required: false
+        type: boolean
+        default: false
+      timeout_minutes:
+        description: The time limit of each job.
+        required: false
+        type: number
+        default: 60
+      also:
+        description: Directories of the library that a step of the goal's own builds, with spaces between them; the check for unread Lean files leaves them out.
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CHECK_REF: ${{ inputs.ref }}
+  SHARDS: ${{ inputs.shards }}
+  ALSO: ${{ inputs.also }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.parts.outputs.parts }}
+    steps:
+      - name: Match every input against its pattern, and number the parts
+        id: parts
+        run: |
+          set -euo pipefail
+          [[ "$CHECK_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "ref must be a full commit hash"; exit 2; }
+          [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 16 ] || { echo "shards must be a number from 1 to 16"; exit 2; }
+          [[ "$ALSO" =~ ^[A-Za-z0-9_./\ -]*$ ]] && [[ "$ALSO" != *..* ]] || { echo "also must be directory names"; exit 2; }
+          echo "parts=[$(seq -s, 0 $((SHARDS - 1)))]" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: plan
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.parts) }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    env:
+      SHARD: ${{ matrix.shard }}
+      SELFCHECK_ALL: ${{ inputs.full && '--all' || '' }}
+    steps:
+      - name: Fetch the goal
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          path: goal
+          persist-credentials: false
+
+      - name: Fetch the check's tools at the commit the goal names
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: colpg/proving-ground-goal-check
+          ref: ${{ inputs.ref }}
+          path: check
+          persist-credentials: false
+
+      - name: Install the Lean release the goal names, and the sandbox tool
+        run: |
+          set -euo pipefail
+          spec="$(tr -d '[:space:]' < goal/lean-toolchain)"; version="${spec##*:}"; version="${version#v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a Lean release: $spec"; exit 2; }
+          # The archive is compared with the SHA-256 this repository holds for that release, and no other release is installed.
+          want="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], {}).get("linux_x86_64_sha256", ""))' check/lean-releases.json "$version")"
+          [ -n "$want" ] || { echo "Lean $version is not in lean-releases.json of the check"; exit 2; }
+          curl -sSfL "https://github.com/leanprover/lean4/releases/download/v${version}/lean-${version}-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          echo "${want}  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
+          # Outside the home directory: the judge's sandbox hides home directories.
+          sudo mkdir -p /opt/lean
+          sudo tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C /opt/lean --strip-components=1
+          # The machine lists package sources that have nothing to do with us, and one of them failing must not fail this.
+          sudo apt-get update -qq || echo "apt-get update reported errors; installing anyway"
+          sudo apt-get install -y -qq bubblewrap
+          echo "/opt/lean/bin" >> "$GITHUB_PATH"
+
+      - name: Let the sandbox start
+        run: |
+          # Ubuntu 24.04 refuses unprivileged user namespaces unless a profile allows the program.
+          # The narrow fix is a profile for this one executable. The broad one is a system setting.
+          probe() { bwrap --unshare-user --ro-bind / / true 2>/dev/null; }
+          if probe; then echo "the sandbox starts as the machine comes"; exit 0; fi
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap > /dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap || true
+          if probe; then echo "the sandbox starts with a profile for bwrap alone"; exit 0; fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if probe; then echo "the sandbox starts only with the system-wide setting relaxed"; exit 0; fi
+          echo "the sandbox cannot start on this machine"; exit 1
+
+      - name: Check that the build's sandbox is in force
+        run: bash goal/tools/build.sh --check-sandbox
+
+      - name: What this part builds
+        # The challenges, the answers of this part's jobs, and this part's share of the files no job reaches.
+        run: python3 check/selfcheck_changed.py --targets "$RUNNER_TEMP/targets.txt" --shard "$SHARD/$SHARDS" --goal goal
+
+      - name: Build the library, the challenges and this part's answers inside the sandbox
+        # The files in Proofs/ and Cuts/ are answers, and an answer can run code while it builds.
+        # The list of what was built is written only when the build ended well, and outside the goal's
+        # directory, where no build can write: the judging step believes it.
+        run: |
+          set -euo pipefail
+          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
+          bash goal/tools/build.sh "${targets[@]}"
+          cp "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/built.txt"
+
+      - name: Refuse a Lean file of the library that no step of this check compiles
+        # Lean builds what the library's root imports and what the challenges, cuts and answers import. A file
+        # that nothing imports is never read, and the check would be green all the same.
+        run: |
+          set -euo pipefail
+          args=()
+          for d in $ALSO; do args+=(--also "$d"); done
+          python3 check/unread_lean.py --goal goal "${args[@]}"
+
+      - name: Name the list of what earlier runs judged
+        # The names a goal's own workflow used before it called this one, so that the list is carried over.
+        id: names
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          part=""; if [ "$SHARDS" -gt 1 ]; then part="part${SHARD}of${SHARDS}-"; fi
+          echo "key=selfcheck-state-${REF_NAME}-${part}${RUN}" >> "$GITHUB_OUTPUT"
+          echo "own=selfcheck-state-${REF_NAME}-${part}" >> "$GITHUB_OUTPUT"
+          echo "base=selfcheck-state-${BASE_REF}-${part}" >> "$GITHUB_OUTPUT"
+
+      - name: What earlier runs judged
+        # A list of answers that the judge accepted, each under a key made of the answer and of everything
+        # it could depend on. Kept outside the goal's directory, which the sandbox hides from a build.
+        id: state
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/selfcheck-state.json
+          key: ${{ steps.names.outputs.key }}
+          restore-keys: |
+            ${{ steps.names.outputs.own }}
+            ${{ steps.names.outputs.base }}
+
+      - name: Judge the answers that need it
+        # An answer judged before is carried over while nothing it rests on has changed. One for which the
+        # statements only grew at their ends was built by the step above, and is not built a second time.
+        run: python3 check/selfcheck_changed.py "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal --built "$RUNNER_TEMP/built.txt"
+
+      - name: Keep what was judged, for the next run
+        # Also when the judging failed or was stopped: what it had accepted until then is kept. Not when the
+        # run failed before the list was fetched: an empty list saved then would hide the one before it.
+        if: always() && steps.state.outcome == 'success'
+        run: |
+          test -f "$RUNNER_TEMP/selfcheck-state.json" || echo '{"accepted": {}}' > "$RUNNER_TEMP/selfcheck-state.json"
+
+      - name: Save the list
+        if: always() && steps.state.outcome == 'success'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/selfcheck-state.json
+          key: ${{ steps.names.outputs.key }}

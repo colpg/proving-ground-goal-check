@@ -1,0 +1,39 @@
+# The tests of the two tools, on two public goals at fixed commits: one with many answers, one as it was before
+# its first answer. Lean is not run here: the tests replace the calls of a goal's tools/build.sh by a stand-in.
+# What a check does with Lean is shown by the goals that call the shared workflow.
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WITH_ANSWERS: colpg/proving-ground-symmetric-circuits
+      WITH_ANSWERS_COMMIT: 76b405a2ff2e71d1501b4450212500116710fea2
+      WITHOUT_ANSWERS: colpg/proving-ground-latin-balance
+      WITHOUT_ANSWERS_COMMIT: 9e4e43e0ea8fdae946af6ce5dec9ef49461eac77
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch the two goals at their commits
+        run: |
+          set -euo pipefail
+          fetch() { git init -q "$1"; git -C "$1" fetch -q --depth 1 "https://github.com/$2.git" "$3"; git -C "$1" checkout -q FETCH_HEAD; git -C "$1" checkout -q -b at; }
+          fetch "$RUNNER_TEMP/with" "$WITH_ANSWERS" "$WITH_ANSWERS_COMMIT"
+          fetch "$RUNNER_TEMP/without" "$WITHOUT_ANSWERS" "$WITHOUT_ANSWERS_COMMIT"
+      - name: What the tool has in common with a goal's own copy
+        run: python3 test_selfcheck_changed.py "$RUNNER_TEMP/with"
+      - name: What it does that a goal's own copy did not
+        run: python3 test_shared.py "$RUNNER_TEMP/with" "$RUNNER_TEMP/without"
+      - name: The workflow puts no input into a command, and pins every action by its commit
+        run: python3 test_workflow.py
