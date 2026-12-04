@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE]
-selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR]
+"""selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE] [--ledger FILE]
+selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR] [--ledger FILE]
 
 Judges the answers of this repository as tools/selfcheck.py does, with Lean's own judge inside the sandbox, with
 one difference: an answer that was accepted before is not judged again while nothing it could depend on has
@@ -48,6 +48,16 @@ only begin with them. An answer can also reach a file that is in no key: a closi
 implication under Cuts/. For each answer the file notes those files too, with length and SHA-256, and the case applies
 only while each is what was noted.
 
+And a last one, for an answer that this repository's own runs have never judged: THE PLATFORM'S JUDGE ACCEPTED THIS
+VERY FILE. A file under Proofs/ is put there by Proving Ground after its judge accepted it, and the public ledger says
+against which commit of the goal and which bytes. With --ledger FILE, a copy of that ledger (fetch_ledger.py writes
+one), such an answer is not judged a second time while everything the verdict rested on is what it was at that commit;
+if the statements only grew since, it is built again, as above. What is asked of an entry is written out at
+from_ledger() below, and the copy is used only if it is a whole chain: every entry from the first, each hash
+recomputed. Without this, a pull request to a goal with many new answers judged every one of them again, on the same
+machines, hours after the platform had. What it rests on that the other cases do not: that the ledger served over
+HTTPS is the platform's ledger. The signatures the entries carry are not checked here.
+
 --plan judges nothing: it prints, for each answer, its key and whether it would be judged, built or carried over.
 
 --shard I/K takes only the answers whose label falls into part I of K (by a hash of the label, so that an answer
@@ -94,7 +104,7 @@ def taken(name):
 
 
 away = lambda p: None if p is None else os.path.join(STARTED_IN, p)          # a path given on the command line, kept through the chdir
-GOAL, BUILT_FILE, TARGETS = away(taken("--goal")), away(taken("--built")), away(taken("--targets"))
+GOAL, BUILT_FILE, TARGETS, LEDGER_FILE = away(taken("--goal")), away(taken("--built")), away(taken("--targets")), away(taken("--ledger"))
 ROOT = os.path.abspath(GOAL) if GOAL else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(ROOT)
 SHARD = None
@@ -105,7 +115,7 @@ if "--shard" in argv:
 args = [x for x in argv if not x.startswith("--")]
 ALL, PLAN = "--all" in argv, "--plan" in argv
 if len(args) not in ((0, 1) if TARGETS else (1,)) or [x for x in argv if x.startswith("--") and x not in ("--all", "--plan")] or (TARGETS and (PLAN or BUILT_FILE)):
-    sys.exit("usage: selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE]   or   selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR]")
+    sys.exit("usage: selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE] [--ledger FILE]   or   selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR] [--ledger FILE]")
 STATE = away(args[0]) if args else None
 BUILT = set(open(BUILT_FILE, encoding="utf-8").read().split()) if BUILT_FILE and os.path.isfile(BUILT_FILE) else set()
 
@@ -283,6 +293,105 @@ def job_key(base, j):
     return h.hexdigest()
 
 
+# ---- what Proving Ground's own judge accepted: the public ledger ----------------------------------------------------
+
+def read_ledger(path):
+    """The entries of a copy of Proving Ground's public ledger, by the SHA-256 of the answer each names; or
+    None, with the reason, when the copy is not a whole chain. A whole chain is: entries numbered 1 to n with none
+    missing, each naming the hash of the one before, and each hash the SHA-256 of that hash followed by the entry's
+    body. A copy that fails this is not used at all: a part of a chain proves nothing about what was left out."""
+    try: data = json.load(open(path, encoding="utf-8"))
+    except Exception as e: return None, "it could not be read (%s)" % e
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not items: return None, "it holds no entries"
+    by, prev = {}, ""
+    for n, e in enumerate(items, 1):
+        if not isinstance(e, dict) or e.get("seq") != n or not isinstance(e.get("body"), str) or not isinstance(e.get("hash"), str):
+            return None, "entry %d is missing or out of place" % n
+        if (e.get("prev_hash") or "") != prev or sha((prev + e["body"]).encode("utf-8")) != e["hash"]:
+            return None, "entry %d does not continue the chain" % n
+        prev = e["hash"]
+        try: b = json.loads(e["body"])
+        except ValueError: continue
+        if isinstance(b, dict) and isinstance(b.get("answer_sha256"), str):          # every verdict on these bytes, whatever it says
+            by.setdefault(b["answer_sha256"], []).append(dict(b, seq=n))
+    return by, "%d entries, a whole chain" % len(items)
+
+
+def at_commit(commit, path):
+    """The bytes of a file at a commit of this repository, or None when the commit has no such file."""
+    r = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (commit, path)], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def same_as_at(commit, path):
+    """A file is, byte for byte, what it was at that commit; a file that is in neither counts as the same."""
+    was = at_commit(commit, path)
+    if not os.path.isfile(path): return was is None
+    return was is not None and open(path, "rb").read() == was
+
+
+def axioms_at(data):
+    """What a goal's own description says about axioms, read from its bytes: the value of `permitted_axioms`."""
+    import tomllib
+    try: return json.dumps(tomllib.loads(data.decode("utf-8")).get("permitted_axioms"), sort_keys=True)
+    except Exception: return None
+
+
+LEDGER, LEDGER_SAYS = (read_ledger(LEDGER_FILE) if LEDGER_FILE and os.path.isfile(LEDGER_FILE) else (None, "no copy was given" if not LEDGER_FILE else "the copy is not there"))
+
+
+def from_ledger(j):
+    """THE PLATFORM'S JUDGE ACCEPTED THIS VERY FILE. An answer under Proofs/ is put there by Proving Ground after its
+    judge, six kernels on a machine of its own, accepted it against the goal as it was at one commit, and the public
+    ledger says which commit and which bytes. Such an answer need not be judged a second time here, as long as
+    everything the verdict rested on is still what it was at that commit. This returns ("known", entry) when that is
+    so, ("grew", entry) when the one difference is that statement files got longer at their ends or that there are
+    new ones (the answer is then BUILT again, as in the case THE STATEMENTS ONLY GREW), and None otherwise.
+
+    What is asked, all of it, for an entry of the ledger to count:
+      * the entry says accepted, and names the SHA-256 of the answer file as it is now;
+      * it is an entry for this very job: a proof of this problem, or the implication of this cut. The same bytes
+        accepted as an answer to another problem say nothing here;
+      * the NEWEST entry of the ledger for this job and these bytes says accepted too. A judgement that was
+        repeated later and went the other way takes the earlier one with it;
+      * the commit it names is an ancestor of the commit being checked, so it is this repository's own history;
+      * the toolchain, the lake files, the challenge file, the axioms the goal permits, every file under Proofs/ that
+        the answer imports and every other file it reaches outside the statement libraries are, byte for byte, what
+        they were at that commit;
+      * every statement file that was there at that commit is there now and begins with the bytes it had.
+    Where the imports cannot be told for certain, nothing is taken from the ledger. The tools that judge HERE are not
+    asked about: the verdict is the platform's, made by its tools, not by this repository's."""
+    if not LEDGER: return None
+    m = re.fullmatch(r"(proof of|implication of cut) ([A-Za-z0-9_']+)", j["label"])
+    answer, challenge = module_file(j["solution_module"]), module_file(j["challenge_module"])
+    if not m or not os.path.isfile(answer) or not os.path.isfile(challenge): return None
+    files = reach([challenge, answer])
+    if files is None: return None
+    stmts = set(statement_files()); others = sorted(p for p in files if p not in stmts and p != answer)
+    is_mine = lambda e: (e.get("answer_kind") == "proof" and e.get("problem") == m.group(2)) if m.group(1) == "proof of" else (e.get("answer_kind") == "cut" and e.get("cut") == m.group(2))
+    mine = sorted((e for e in LEDGER.get(sha(open(answer, "rb").read()), []) if is_mine(e)), key=lambda e: -e["seq"])
+    if not mine or mine[0].get("outcome") != "accepted": return None
+    for e in mine:
+        c = e.get("goal_commit")
+        if e.get("outcome") != "accepted" or not isinstance(c, str) or not re.fullmatch(r"[0-9a-f]{40}", c): continue
+        if subprocess.run(["git", "merge-base", "--is-ancestor", c, "HEAD"], capture_output=True).returncode != 0: continue
+        if not all(same_as_at(c, p) for p in ["lean-toolchain", "lakefile.toml", "lake-manifest.json"] + others): continue
+        goal_now, goal_then = (open("proving-ground/goal.toml", "rb").read() if os.path.isfile("proving-ground/goal.toml") else b""), at_commit(c, "proving-ground/goal.toml") or b""
+        if axioms_at(goal_now) is None or axioms_at(goal_now) != axioms_at(goal_then): continue
+        then = subprocess.run(["git", "ls-tree", "-r", "--name-only", "-z", c], capture_output=True)
+        if then.returncode != 0: continue
+        libs = {p.split("/")[0] for p in stmts} | {p[:-5] for p in stmts if "/" not in p}
+        were = [p for p in then.stdout.decode("utf-8").split("\0") if p.endswith(".lean") and (p.split("/")[0] in libs or p[:-5] in libs)]
+        grew = any(p not in were for p in stmts); ok = bool(were)
+        for p in were:
+            was = at_commit(c, p); cur = open(p, "rb").read() if os.path.isfile(p) else None
+            if was is None or cur is None or not cur.startswith(was): ok = False; break
+            grew = grew or len(cur) != len(was)
+        if ok: return ("grew" if grew else "known"), e
+    return None
+
+
 TOOL = [sys.executable, os.path.join("tools", "make_challenges.py")]
 for step in (["--check"], ["--jobs", "judge_jobs.json"]):
     if subprocess.run(TOOL + step).returncode != 0: sys.exit("make_challenges.py %s failed" % step[0])
@@ -310,10 +419,17 @@ def fate(j, key, rk):
     if ALL or key is None: return "judge"
     if key in state["accepted"]: return "known"
     was = state["grown"].get(j["label"])
-    if rk is None or not isinstance(was, dict) or was.get("rest") != rk: return "judge"
-    if untouched(j, was, now): return "apart"
-    return "grew" if only_grew(was.get("stmt")) else "judge"
+    if rk is not None and isinstance(was, dict) and was.get("rest") == rk:
+        if untouched(j, was, now): return "apart"
+        if only_grew(was.get("stmt")): return "grew"
+    # Nothing of this repository's own runs covers it. The platform's judge may have accepted this very file.
+    led = from_ledger(j)
+    if led: FROM_LEDGER[j["label"]] = led[1]; return "ledger" if led[0] == "known" else "grew"
+    return "judge"
 
+
+FROM_LEDGER = {}          # by label: the ledger entry an answer's fate rests on, when it rests on one
+if LEDGER_FILE: print("Proving Ground's ledger: %s%s" % (LEDGER_SAYS, "" if LEDGER else ": NOTHING IS TAKEN FROM IT"), flush=True)
 
 if TARGETS:
     # What this part's build step builds. A name goes into a command line, so each is held to the form of a module name.
@@ -321,7 +437,7 @@ if TARGETS:
     for j in jobs: closure(module_file(j["solution_module"]), reached)
     out = (["Problems"] if any(p.startswith("Problems/") and p.endswith(".lean") for p in tracked()) else [])
     # With the list of what earlier runs judged, an answer that the run will carry over is not built again.
-    kept = [j for j in jobs if in_part(j["label"]) and STATE and fate(j, job_key(base, j), rest_key(j)) in ("known", "apart")]
+    kept = [j for j in jobs if in_part(j["label"]) and STATE and fate(j, job_key(base, j), rest_key(j)) in ("known", "apart", "ledger")]
     jobs_built = [j for j in jobs if in_part(j["label"]) and j not in kept]
     out += [j["solution_module"] for j in jobs_built]
     out += [p[:-5].replace("/", ".") for p in answer_files if p not in reached and in_part(p)]          # a file no job reaches is still built, by one part
@@ -341,7 +457,7 @@ if SHARD:
     jobs = [j for j in jobs if in_part(j["label"])]
     print("part %d of %d: %d of the goal's %d answers" % (SHARD[0], SHARD[1], len(jobs), total), flush=True)
 
-bad = judged = carried = built = built_here = apart = 0
+bad = judged = carried = built = built_here = apart = ledger = 0
 
 
 def remember(j, rk):
@@ -355,9 +471,17 @@ def remember(j, rk):
 
 for j in jobs:
     key = job_key(base, j); rk = rest_key(j); what = fate(j, key, rk)
-    known, grew = what in ("known", "apart"), what == "grew"
+    known, grew = what in ("known", "apart", "ledger"), what == "grew"
+    led = FROM_LEDGER.get(j["label"]); said = " (Proving Ground's judge accepted this file: ledger entry %d, at commit %s)" % (led["seq"], led["goal_commit"][:7]) if led else ""
     if PLAN:
         print("%-12s %-42s %s" % ("carried over" if known else "to build" if grew else "to judge", j["label"], key)); carried += known; built += grew; judged += not known and not grew
+        continue
+    if what == "ledger":
+        print("%-8s %-42s        accepted by Proving Ground's judge (ledger entry %d, at commit %s); nothing it rests on has changed since" % ("accepted", j["label"], led["seq"], led["goal_commit"][:7]), flush=True)
+        carried += 1; ledger += 1
+        state["accepted"][key] = {"label": j["label"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "how": "carried over from Proving Ground's ledger, entry %d" % led["seq"]}
+        with open(STATE, "w", encoding="utf-8") as f: json.dump(state, f, indent=1)
+        remember(j, rk)
         continue
     if what == "apart":
         print("%-8s %-42s        judged before; statement files changed, and none that it imports" % ("accepted", j["label"]), flush=True); carried += 1; apart += 1
@@ -369,7 +493,7 @@ for j in jobs:
         print("%-8s %-42s        judged before; nothing it depends on has changed" % ("accepted", j["label"]), flush=True); carried += 1; remember(j, rk)
         continue
     if grew and j["solution_module"] in BUILT:
-        print("%-8s %-42s        built by this run's build step with the statements as they are, not judged again: the statements only grew at their ends" % ("accepted", j["label"]), flush=True)
+        print("%-8s %-42s        built by this run's build step with the statements as they are, not judged again: the statements only grew at their ends%s" % ("accepted", j["label"], said), flush=True)
         built_here += 1
         state["accepted"][key] = {"label": j["label"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "how": "built by the run's build step after the statements grew"}
         with open(STATE, "w", encoding="utf-8") as f: json.dump(state, f, indent=1)
@@ -381,7 +505,7 @@ for j in jobs:
         ok = r.returncode == 0; out = r.stdout + r.stderr
         lines = [l for l in out.split("\n") if l.strip()]; tell = next((l for l in lines if l.startswith("error:") or "bwrap" in l), lines[-1] if lines else "")
         print("%-8s %-42s %3.0fs  %s" % ("accepted" if ok else "REFUSED", j["label"], time.time() - t0,
-              "built again, not judged again: the statements only grew at their ends" if ok else "it no longer builds with the statements as they are: exit %d: %s" % (r.returncode, tell[:120])), flush=True)
+              "built again, not judged again: the statements only grew at their ends" + said if ok else "it no longer builds with the statements as they are: exit %d: %s" % (r.returncode, tell[:120])), flush=True)
         built += 1; bad += not ok
         if ok:
             state["accepted"][key] = {"label": j["label"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "how": "built again after the statements grew"}
@@ -409,5 +533,6 @@ if PLAN:
     print("%d answers: %d to judge, %d to build, %d carried over" % (len(jobs), judged, built, carried)); sys.exit(0)
 print("%d of %d answers accepted: %d judged now, %d built again because the statements only grew, %d carried over from earlier runs%s" % (
     len(jobs) - bad, len(jobs), judged, built, carried, (", %d built by this run's build step and not a second time" % built_here) if BUILT_FILE else "")
-    + ("; of those carried over, %d had statement files change that they do not import" % apart if apart else ""))
+    + ("; of those carried over, %d had statement files change that they do not import" % apart if apart else "")
+    + ("; of those carried over, %d on the word of Proving Ground's ledger" % ledger if ledger else ""))
 sys.exit(1 if bad else 0)

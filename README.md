@@ -31,6 +31,7 @@ jobs:
 | `full` | Judge every answer again, whatever earlier runs judged. A goal does this once a week. |
 | `timeout_minutes` | The time limit of each job. Default 60. |
 | `also` | Directories of the library that a step of the goal's own builds; the check for unread files leaves them out. |
+| `ledger` | Take from Proving Ground's public ledger which answers its judge accepted, so that they are not judged a second time here. Default true. |
 | `mathlib` | The goal depends on Mathlib: it is fetched at the revision the goal pins, with its build cache, before anything of the goal is built. Default false. |
 
 The goal's own files that take part stay in the goal: `tools/build.sh`, which is the sandbox, and
@@ -39,8 +40,9 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
 
 ## What a run does
 
-1. **Fetches the list of what earlier runs judged.** It lies outside the goal's directory, in a place the sandbox
-   hides from a build.
+1. **Fetches the list of what earlier runs judged**, and a copy of Proving Ground's public ledger
+   (`fetch_ledger.py`). Both lie outside the goal's directory, in a place the sandbox hides from a build. The goal
+   is fetched with its whole history.
 2. **Says what this part builds** (`selfcheck_changed.py --targets`, given that list): the challenges, this part's
    share of the files under `Proofs/` and `Cuts/` that no job reaches, and the answers of this part's jobs **that
    the run will not carry over**. An answer judged before, with every file it is built from unchanged, is not
@@ -48,7 +50,7 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
 3. **Builds that, inside the sandbox.** Only when the build ended well is the list of what was built written, to a
    place outside the goal's directory, where no build can write.
 4. **Refuses a Lean file of the library that no step compiles** (`unread_lean.py`).
-5. **Judges the answers that need it** (`selfcheck_changed.py`). There are four cases, and the file's own text
+5. **Judges the answers that need it** (`selfcheck_changed.py`). There are five cases, and the file's own text
    says exactly when each holds:
    - *carried over*: the answer was accepted before, and nothing it could depend on has changed;
    - *carried over, though statement files changed*: none of the files that changed is one the answer's challenge
@@ -58,6 +60,13 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
    - *built, not judged again*: the one thing that changed is that statements were added at the end of a file, or
      in a new file. Every statement the answer rests on is where it was, byte for byte. The build in step 2 has
      shown that it still builds; it is not built a second time;
+   - *accepted by Proving Ground's judge*: the answer was never judged by a run of this check, and the public
+     ledger says that the platform's judge accepted this very file, as an answer to this very problem, against a
+     commit of the goal that is in its history. If the toolchain, the lake files, the challenge, the axioms the
+     goal permits and every file the answer imports are what they were at that commit, it is carried over; if
+     besides that the statements only grew, it is built by step 2 and not judged. The newest entry for the same
+     answer must say accepted too. A copy of the ledger that is not a whole chain, from its first entry on with
+     every hash recomputed, is not used at all;
    - *judged*: everything else. A byte changed in the middle of a statements file, an answer changed, a tool or a
      pin changed, or the weekly run.
 
@@ -71,6 +80,11 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
   what earlier runs had judged. On a goal with 121 answers in four parts, a run in which every answer was carried
   over took 13 minutes 55 seconds, nearly all of it that build. The same run without it took 1 minute 41 seconds
   ([the goal's pull request](https://github.com/colpg/proving-ground-sorting-networks/pull/11) has both).
+- **An answer that the platform's judge accepted is not judged a second time.** Before, the first run after a merge
+  judged again every answer that had come in since the goal's last run. On a goal that had 78 answers and cuts accepted in a
+  day, a pull request that only added statements took 2 hours 53 minutes of a limit of 3 hours, in four parts, to
+  repeat what six kernels had found the same day. With the ledger, a plan of that goal from an empty list reads:
+  of 150 answers, 3 carried over, 128 to build and 19 to judge.
 - **A goal with no answer yet** has nothing to judge, and that is no failure. Answers found by no job while there
   are files under `Proofs/` or `Cuts/` still is one.
 
@@ -84,7 +98,11 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
 - For an answer that was *built, not judged again*: the judge's own comparison, its look at the axioms and the five
   other kernels are not repeated. They looked at the same statement and the same answer before. A goal that takes
   in another's text must still read that text. The weekly full run repeats everything.
-- Anything about Proving Ground's own verdicts.
+- For an answer that was *accepted by Proving Ground's judge*: this check then says nothing of its own about that
+  answer. It rests on the platform's verdict and on the ledger being the platform's: the copy is read over HTTPS
+  and its chain of hashes is recomputed, but the signatures the entries carry are not checked here (the results
+  repository's `tools/check_entry.py` does that for one entry). The weekly full run judges everything here too.
+- Anything else about Proving Ground's own verdicts.
 
 ## The tests
 
@@ -97,6 +115,11 @@ let a changed statements file or a changed implication pass, that do not follow 
 `import` that names no module, a module with no file, a lake file that moves a library, the name behind
 `import all`, a second `import` on a line), that build too much or too little, and that let `--all` or a changed
 answer through.
+For the ledger, `test_selfcheck_changed.py` builds a ledger with a true chain and runs 21 cases on it; it
+fails on each of twelve altered copies of the tool: ones that take an entry that says rejected, an acceptance that a
+later entry took back, an entry for another problem, a commit outside the goal's history, other bytes, a broken chain; that do not compare the toolchain, the
+files an answer imports or the permitted axioms; that take a statements file changed in the middle for a grown one,
+or a grown one for an unchanged one; and that believe the ledger in a full run.
 `python3 test_workflow.py` reads the workflow's text. The workflow `tests` runs all three on two public goals at
 fixed commits.
 

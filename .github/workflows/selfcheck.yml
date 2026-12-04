@@ -40,6 +40,11 @@ on:
         required: false
         type: string
         default: ""
+      ledger:
+        description: Take from Proving Ground's public ledger which answers its judge accepted, so that they are not judged a second time here.
+        required: false
+        type: boolean
+        default: true
       mathlib:
         description: The goal depends on Mathlib. It is then fetched at the revision the goal pins, with its build cache, before anything of the goal is built.
         required: false
@@ -82,10 +87,13 @@ jobs:
       SHARD: ${{ matrix.shard }}
       SELFCHECK_ALL: ${{ inputs.full && '--all' || '' }}
     steps:
-      - name: Fetch the goal
+      - name: Fetch the goal, with its history
+        # The whole history: an answer that Proving Ground's judge accepted was judged against the goal at one of
+        # its earlier commits, and the check compares the files of that commit with the files as they are.
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: goal
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Fetch the check's tools at the commit the goal names
@@ -174,12 +182,19 @@ jobs:
             ${{ steps.names.outputs.own }}
             ${{ steps.names.outputs.base }}
 
+      - name: Fetch Proving Ground's public ledger
+        # What the platform's own judge accepted, and against which commit of the goal. Read without an account. A
+        # ledger that cannot be fetched fails nothing: the check then judges as it did before.
+        if: ${{ inputs.ledger }}
+        timeout-minutes: 5
+        run: python3 check/fetch_ledger.py "$RUNNER_TEMP/ledger.json"
+
       - name: What this part builds
         # The challenges, this part's share of the files no job reaches, and the answers of this part's jobs that
         # the run will not carry over: an answer judged before, with nothing it is built from changed since, is not
         # built again. The list of what earlier runs judged is read here and written by no build: it lies outside
         # the goal's directory, in a place the sandbox hides.
-        run: python3 check/selfcheck_changed.py --targets "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal
+        run: python3 check/selfcheck_changed.py --targets "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal --ledger "$RUNNER_TEMP/ledger.json"
 
       - name: Build the library, the challenges and this part's answers that need it, inside the sandbox
         # The files in Proofs/ and Cuts/ are answers, and an answer can run code while it builds.
@@ -202,9 +217,10 @@ jobs:
 
       - name: Judge the answers that need it
         # An answer judged before is carried over while nothing it rests on has changed, and so is one for which
-        # only statement files changed that it does not import. One for which the statements only grew at their
+        # only statement files changed that it does not import, and one that Proving Ground's judge accepted
+        # (its public ledger says so) while everything that verdict rested on is as it was. One for which the statements only grew at their
         # ends was built by the step above, and is not built a second time.
-        run: python3 check/selfcheck_changed.py "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal --built "$RUNNER_TEMP/built.txt"
+        run: python3 check/selfcheck_changed.py "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal --built "$RUNNER_TEMP/built.txt" --ledger "$RUNNER_TEMP/ledger.json"
 
       - name: Keep what was judged, for the next run
         # Also when the judging failed or was stopped: what it had accepted until then is kept. Not when the
