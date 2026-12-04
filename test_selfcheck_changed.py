@@ -7,7 +7,8 @@ case, "does not build"). Everything else is the tool as it is: its keys, its sta
 
 Each case says what must happen, and the test fails if anything else does. The cases that matter most are the ones
 where an answer must NOT be let through cheaply: a byte changed in the middle of a statements file, an answer changed,
-a judging tool changed, --all, and a build that fails after the statements grew."""
+a judging tool changed, --all, and a build that fails after the statements grew. A new statements file that no answer
+imports is the one case where nothing is built: test_shared.py has the cases around it."""
 import json, os, re, runpy, shutil, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__)); TOOL = os.path.join(HERE, "selfcheck_changed.py")
@@ -64,7 +65,14 @@ append(stm, "\n-- a statement added at the end\n"); git("commit", "-qam", "appen
 case("a statements file grew at its end: built again, not judged", (0, 0, N, 0), run())
 case("and after that, carried over", (0, 0, 0, N), run())
 new = os.path.join(repo, libs[0], "ANewModule.lean"); open(new, "w").write("-- a new module\n"); git("add", new); git("commit", "-qm", "new module")
-case("a new file in a statements library: built again", (0, 0, N, 0), run())
+case("a new file in a statements library, which nothing imports: carried over, with no build", (0, 0, 0, N), run())
+# A file that the statements file imports is read by every answer through it: when it grows, they are built again.
+under = [os.path.join(repo, m.replace(".", "/") + ".lean") for m in re.findall(r"^import\s+(\S+)", open(stm, encoding="utf-8").read(), re.M) if m.split(".")[0] in libs]
+under = [f for f in under if os.path.isfile(f)]
+if under:
+    append(under[0], "\n-- a definition added at the end\n"); git("commit", "-qam", "a file the statements import grew")
+    case("a file that the statements file imports grew at its end: built again, not carried over", (0, 0, N, 0), run())
+else: print("     (this goal's statements file imports no other file of its library: that case is not run here)")
 data = open(stm, "rb").read(); mid = len(data) // 2; open(stm, "wb").write(data[:mid] + b" " + data[mid:]); git("commit", "-qam", "a byte in the middle")
 case("A BYTE CHANGED IN THE MIDDLE of a statements file: everything is judged", (0, N, 0, 0), run())
 append(stm, "\n-- more at the end\n"); git("commit", "-qam", "appended again"); BUILD_FAILS[0] = True

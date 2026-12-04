@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE]
-selfcheck_changed.py --targets FILE [--shard I/K] [--goal DIR]
+selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR]
 
 Judges the answers of this repository as tools/selfcheck.py does, with Lean's own judge inside the sandbox, with
 one difference: an answer that was accepted before is not judged again while nothing it could depend on has
@@ -35,6 +35,19 @@ length and SHA-256 of each of their files as they were. "Longer at the end" is c
 worth of the present file must have the old hash. An import added at the top of a file changes its first bytes, so a
 statements file that imports something new is not such a case, and everything is judged.
 
+And one more, for a goal whose cuts bring their statements in modules of their own: NO STATEMENT FILE IT IMPORTS HAS
+CHANGED. A statement file is then added, or changed, that an answer's challenge and the answer do not import, directly
+or through other files. Nothing that such an answer is built from is another than it was: it is carried over, with no
+build and no judgement. For this the imports are read from the files' text, and read widely: every module named after
+the word `import` anywhere in a file counts, in a comment too, so that the files found are at least those Lean reads.
+Where that cannot be told for certain (an `import` that is not followed by a plain module name, a file with a name in
+French quotes, a module of the goal's own libraries with no file, a lake file that puts a library elsewhere than in a
+directory of its name), this case does not apply, and the answer goes the way it went before: built again if the
+statements only grew, and judged otherwise. The statement files that are reached must be the very bytes they were, not
+only begin with them. An answer can also reach a file that is in no key: a closing proof imports its cut's
+implication under Cuts/. For each answer the file notes those files too, with length and SHA-256, and the case applies
+only while each is what was noted.
+
 --plan judges nothing: it prints, for each answer, its key and whether it would be judged, built or carried over.
 
 --shard I/K takes only the answers whose label falls into part I of K (by a hash of the label, so that an answer
@@ -48,6 +61,10 @@ the same file serves as a goal's own copy and as the one a shared workflow runs 
 one module or library to a line. That is every challenge (the library Problems), the answer of each of this part's
 jobs, and every other Lean file under Proofs/ and Cuts/ that no job reaches, shared out among the parts in the same
 way. Over all parts everything is built that a build of the whole goal builds, and each answer by one part only.
+Given STATE_FILE as well, it leaves out the answers that the run will carry over: those judged before under their
+present key, and those of the case NO STATEMENT FILE IT IMPORTS HAS CHANGED. Building such an answer again would
+show nothing: every file it is built from is what it was when the judge accepted it. With --all nothing is left out,
+as nothing is carried over.
 
 --built FILE names the modules that the build step of THIS run has built, with the statements as they are now (the
 workflow writes the file only after that build ended well, and outside the goal's directory, where no build can
@@ -87,8 +104,8 @@ if "--shard" in argv:
     SHARD = (int(m.group(1)), int(m.group(2))); del argv[at:at + 2]
 args = [x for x in argv if not x.startswith("--")]
 ALL, PLAN = "--all" in argv, "--plan" in argv
-if len(args) != (0 if TARGETS else 1) or [x for x in argv if x.startswith("--") and x not in ("--all", "--plan")] or (TARGETS and (ALL or PLAN or BUILT_FILE)):
-    sys.exit("usage: selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE]   or   selfcheck_changed.py --targets FILE [--shard I/K] [--goal DIR]")
+if len(args) not in ((0, 1) if TARGETS else (1,)) or [x for x in argv if x.startswith("--") and x not in ("--all", "--plan")] or (TARGETS and (PLAN or BUILT_FILE)):
+    sys.exit("usage: selfcheck_changed.py STATE_FILE [--all] [--plan] [--shard I/K] [--goal DIR] [--built FILE]   or   selfcheck_changed.py --targets FILE [STATE_FILE] [--all] [--shard I/K] [--goal DIR]")
 STATE = away(args[0]) if args else None
 BUILT = set(open(BUILT_FILE, encoding="utf-8").read().split()) if BUILT_FILE and os.path.isfile(BUILT_FILE) else set()
 
@@ -171,6 +188,88 @@ def closure(path, seen=None):
     return seen
 
 
+NAME_ = r"[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*"
+IMPORT_WORD = re.compile(r"(?<![\w.'])import(?![\w'])")
+IMPORT_NAME = re.compile(r"(?<![\w.'])import\s+(%s)(?![\w'.])" % NAME_)
+IMPORT_ALL_NAME = re.compile(r"(?<![\w.'])import\s+all\s+(%s)(?![\w'.])" % NAME_)
+
+
+_NAMED = {}          # what named_imports() found, by file: one run reads each file once
+
+
+def named_imports(path):
+    """Every module that a Lean file names after the word `import`, anywhere in its text, or None when that cannot
+    be told for certain. It reads widely on purpose: a module named in a comment counts, and after `import all` both
+    `all` and the name behind it count. More than Lean reads is no harm here. Less would be: so a file in which an
+    `import` is not followed by a plain module name, or which holds a name in French quotes, is not read at all."""
+    if path in _NAMED: return _NAMED[path]
+    try: text = open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError): text = None
+    names = None if text is None or "\u00ab" in text or "\u00bb" in text else IMPORT_NAME.findall(text)
+    if names is not None and len(names) != len(IMPORT_WORD.findall(text)): names = None
+    _NAMED[path] = None if names is None else set(names) | set(IMPORT_ALL_NAME.findall(text))
+    return _NAMED[path]
+
+
+def lake_libraries():
+    """The names of the goal's libraries, or None when the lake file gives one of them more than a name and globs:
+    then a module's file need not be where its name says."""
+    import tomllib
+    libs = tomllib.load(open("lakefile.toml", "rb")).get("lean_lib", [])
+    if not libs or any(not isinstance(l, dict) or set(l) - {"name", "globs"} or not isinstance(l.get("name"), str) for l in libs): return None
+    return {l["name"] for l in libs}
+
+
+def reach(starts):
+    """Every file of the goal that the files in `starts` import, directly or through others, themselves included.
+    None when that cannot be told for certain: see named_imports(), and a module of one of the goal's own libraries
+    that has no file."""
+    libs = lake_libraries()
+    if libs is None: return None
+    seen, todo = set(), list(starts)
+    while todo:
+        p = todo.pop()
+        if p in seen: continue
+        if not os.path.isfile(p): return None
+        seen.add(p); mods = named_imports(p)
+        if mods is None: return None
+        for m in sorted(mods):
+            f = module_file(m)
+            if os.path.isfile(f): todo.append(f)
+            elif m.split(".")[0] in libs: return None
+    return seen
+
+
+def beside(j, now):
+    """The files that an answer's challenge and the answer import which are neither statement files nor in the
+    answer's own key (an implication under Cuts/ that a closing proof imports is one), each with its length and
+    its SHA-256. None when the imports cannot be told for certain."""
+    challenge, answer = module_file(j["challenge_module"]), module_file(j["solution_module"])
+    files = reach([challenge, answer])
+    if files is None: return None
+    keyed = {challenge} | closure(answer)
+    return {p: [os.path.getsize(p), sha(open(p, "rb").read())] for p in sorted(files) if p not in now and p not in keyed}
+
+
+def untouched(j, was, now):
+    """The case NO STATEMENT FILE IT IMPORTS HAS CHANGED. `was` is what was noted when the answer was last accepted:
+    under `stmt` each statement file there was, and under `more` each other file the answer reached outside its own
+    key, all with length and SHA-256. True when every statement file that the answer's challenge and the answer
+    import now is, byte for byte, what was noted, and so is every such other file. False when it is not so, when
+    nothing was noted, and when the imports cannot be told for certain."""
+    old, more = was.get("stmt"), was.get("more")
+    if not isinstance(old, dict) or not old or not isinstance(more, dict): return False
+    challenge, answer = module_file(j["challenge_module"]), module_file(j["solution_module"])
+    files = reach([challenge, answer])
+    if files is None: return False
+    keyed = {challenge} | closure(answer)
+    for p in files:
+        if p in now:
+            if old.get(p) != now[p]: return False
+        elif p not in keyed and more.get(p) != [os.path.getsize(p), sha(open(p, "rb").read())]: return False
+    return True
+
+
 def job_key(base, j):
     h = hashlib.sha256()
     h.update(base.encode("ascii") + b"\n")
@@ -190,19 +289,49 @@ for step in (["--check"], ["--jobs", "judge_jobs.json"]):
 jobs = json.load(open("judge_jobs.json", encoding="utf-8"))
 answer_files = [p for p in tracked() if p.endswith(".lean") and (p.startswith("Proofs/") or p.startswith("Cuts/"))]
 in_part = lambda name: SHARD is None or int(sha(name.encode("utf-8"))[:12], 16) % SHARD[1] == SHARD[0]
+state = {"accepted": {}}
+if STATE and os.path.exists(STATE):
+    try:
+        loaded = json.load(open(STATE, encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("accepted"), dict): state = loaded
+        else: print("the state file is not in the expected form: everything is judged")
+    except Exception as e:
+        print("the state file could not be read (%s): everything is judged" % e)
+elif STATE:
+    print("no state file: everything is judged")
+if not isinstance(state.get("grown"), dict): state["grown"] = {}
+base = base_key()
+now = {p: [os.path.getsize(p), sha(open(p, "rb").read())] for p in statement_files()}
+
+
+def fate(j, key, rk):
+    """What is done with one answer: `known` (judged before under this key), `apart` (no statement file it imports
+    has changed), `grew` (the statements only grew at their ends) or `judge`."""
+    if ALL or key is None: return "judge"
+    if key in state["accepted"]: return "known"
+    was = state["grown"].get(j["label"])
+    if rk is None or not isinstance(was, dict) or was.get("rest") != rk: return "judge"
+    if untouched(j, was, now): return "apart"
+    return "grew" if only_grew(was.get("stmt")) else "judge"
+
+
 if TARGETS:
     # What this part's build step builds. A name goes into a command line, so each is held to the form of a module name.
     reached = set()
     for j in jobs: closure(module_file(j["solution_module"]), reached)
     out = (["Problems"] if any(p.startswith("Problems/") and p.endswith(".lean") for p in tracked()) else [])
-    out += [j["solution_module"] for j in jobs if in_part(j["label"])]
+    # With the list of what earlier runs judged, an answer that the run will carry over is not built again.
+    kept = [j for j in jobs if in_part(j["label"]) and STATE and fate(j, job_key(base, j), rest_key(j)) in ("known", "apart")]
+    jobs_built = [j for j in jobs if in_part(j["label"]) and j not in kept]
+    out += [j["solution_module"] for j in jobs_built]
     out += [p[:-5].replace("/", ".") for p in answer_files if p not in reached and in_part(p)]          # a file no job reaches is still built, by one part
     out = list(dict.fromkeys(out))
     for m in out:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_']*(\.[A-Za-z_][A-Za-z0-9_']*)*", m): sys.exit("not a module name, and so not built: %r" % m)
     with open(TARGETS, "w", encoding="utf-8") as f: f.write("".join(m + "\n" for m in out))
-    print("%s%d target(s) for the build step: the challenges, %d answer(s) of %d job(s), %d file(s) that no job reaches" % (
-        ("part %d of %d: " % SHARD) if SHARD else "", len(out), sum(in_part(j["label"]) for j in jobs), len(jobs), sum(p not in reached and in_part(p) for p in answer_files)))
+    print("%s%d target(s) for the build step: the challenges, %d answer(s) of %d job(s), %d file(s) that no job reaches%s" % (
+        ("part %d of %d: " % SHARD) if SHARD else "", len(out), len(jobs_built), len(jobs), sum(p not in reached and in_part(p) for p in answer_files),
+        "; %d answer(s) of this part are left out, since the run will carry them over" % len(kept) if STATE else ""))
     sys.exit(0)
 if not jobs:
     if not answer_files: print("no answer is present yet: nothing to judge"); sys.exit(0)
@@ -212,37 +341,29 @@ if SHARD:
     jobs = [j for j in jobs if in_part(j["label"])]
     print("part %d of %d: %d of the goal's %d answers" % (SHARD[0], SHARD[1], len(jobs), total), flush=True)
 
-state = {"accepted": {}}
-if os.path.exists(STATE):
-    try:
-        loaded = json.load(open(STATE, encoding="utf-8"))
-        if isinstance(loaded, dict) and isinstance(loaded.get("accepted"), dict): state = loaded
-        else: print("the state file is not in the expected form: everything is judged")
-    except Exception as e:
-        print("the state file could not be read (%s): everything is judged" % e)
-else:
-    print("no state file: everything is judged")
-
-base = base_key()
-if not isinstance(state.get("grown"), dict): state["grown"] = {}
-now = {p: [os.path.getsize(p), sha(open(p, "rb").read())] for p in statement_files()}
-bad = judged = carried = built = built_here = 0
+bad = judged = carried = built = built_here = apart = 0
 
 
 def remember(j, rk):
-    """Note, for the case that the statements grow: what this answer's key held besides them, and what they were."""
-    if rk is not None and state["grown"].get(j["label"]) != {"rest": rk, "stmt": now}:
-        state["grown"][j["label"]] = {"rest": rk, "stmt": now}
+    """Note, for the case that the statements change: what this answer's key held besides them, what they were, and
+    what else the answer reached that is in no key."""
+    note = {"rest": rk, "stmt": now, "more": beside(j, now)}
+    if rk is not None and state["grown"].get(j["label"]) != note:
+        state["grown"][j["label"]] = note
         with open(STATE, "w", encoding="utf-8") as f: json.dump(state, f, indent=1)
 
 
 for j in jobs:
-    key = job_key(base, j); rk = rest_key(j)
-    known = (not ALL) and key is not None and key in state["accepted"]
-    was = state["grown"].get(j["label"]) if not ALL else None
-    grew = (not known) and key is not None and rk is not None and isinstance(was, dict) and was.get("rest") == rk and only_grew(was.get("stmt"))
+    key = job_key(base, j); rk = rest_key(j); what = fate(j, key, rk)
+    known, grew = what in ("known", "apart"), what == "grew"
     if PLAN:
         print("%-12s %-42s %s" % ("carried over" if known else "to build" if grew else "to judge", j["label"], key)); carried += known; built += grew; judged += not known and not grew
+        continue
+    if what == "apart":
+        print("%-8s %-42s        judged before; statement files changed, and none that it imports" % ("accepted", j["label"]), flush=True); carried += 1; apart += 1
+        state["accepted"][key] = {"label": j["label"], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "how": "carried over: no statement file it imports has changed"}
+        with open(STATE, "w", encoding="utf-8") as f: json.dump(state, f, indent=1)
+        remember(j, rk)
         continue
     if known:
         print("%-8s %-42s        judged before; nothing it depends on has changed" % ("accepted", j["label"]), flush=True); carried += 1; remember(j, rk)
@@ -287,5 +408,6 @@ for j in jobs:
 if PLAN:
     print("%d answers: %d to judge, %d to build, %d carried over" % (len(jobs), judged, built, carried)); sys.exit(0)
 print("%d of %d answers accepted: %d judged now, %d built again because the statements only grew, %d carried over from earlier runs%s" % (
-    len(jobs) - bad, len(jobs), judged, built, carried, (", %d built by this run's build step and not a second time" % built_here) if BUILT_FILE else ""))
+    len(jobs) - bad, len(jobs), judged, built, carried, (", %d built by this run's build step and not a second time" % built_here) if BUILT_FILE else "")
+    + ("; of those carried over, %d had statement files change that they do not import" % apart if apart else ""))
 sys.exit(1 if bad else 0)

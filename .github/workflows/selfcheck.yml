@@ -125,29 +125,6 @@ jobs:
       - name: Check that the build's sandbox is in force
         run: bash goal/tools/build.sh --check-sandbox
 
-      - name: What this part builds
-        # The challenges, the answers of this part's jobs, and this part's share of the files no job reaches.
-        run: python3 check/selfcheck_changed.py --targets "$RUNNER_TEMP/targets.txt" --shard "$SHARD/$SHARDS" --goal goal
-
-      - name: Build the library, the challenges and this part's answers inside the sandbox
-        # The files in Proofs/ and Cuts/ are answers, and an answer can run code while it builds.
-        # The list of what was built is written only when the build ended well, and outside the goal's
-        # directory, where no build can write: the judging step believes it.
-        run: |
-          set -euo pipefail
-          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
-          bash goal/tools/build.sh "${targets[@]}"
-          cp "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/built.txt"
-
-      - name: Refuse a Lean file of the library that no step of this check compiles
-        # Lean builds what the library's root imports and what the challenges, cuts and answers import. A file
-        # that nothing imports is never read, and the check would be green all the same.
-        run: |
-          set -euo pipefail
-          args=()
-          for d in $ALSO; do args+=(--also "$d"); done
-          python3 check/unread_lean.py --goal goal "${args[@]}"
-
       - name: Name the list of what earlier runs judged
         # The names a goal's own workflow used before it called this one, so that the list is carried over.
         id: names
@@ -174,9 +151,36 @@ jobs:
             ${{ steps.names.outputs.own }}
             ${{ steps.names.outputs.base }}
 
+      - name: What this part builds
+        # The challenges, this part's share of the files no job reaches, and the answers of this part's jobs that
+        # the run will not carry over: an answer judged before, with nothing it is built from changed since, is not
+        # built again. The list of what earlier runs judged is read here and written by no build: it lies outside
+        # the goal's directory, in a place the sandbox hides.
+        run: python3 check/selfcheck_changed.py --targets "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal
+
+      - name: Build the library, the challenges and this part's answers that need it, inside the sandbox
+        # The files in Proofs/ and Cuts/ are answers, and an answer can run code while it builds.
+        # The list of what was built is written only when the build ended well, and outside the goal's
+        # directory, where no build can write: the judging step believes it.
+        run: |
+          set -euo pipefail
+          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
+          bash goal/tools/build.sh "${targets[@]}"
+          cp "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/built.txt"
+
+      - name: Refuse a Lean file of the library that no step of this check compiles
+        # Lean builds what the library's root imports and what the challenges, cuts and answers import. A file
+        # that nothing imports is never read, and the check would be green all the same.
+        run: |
+          set -euo pipefail
+          args=()
+          for d in $ALSO; do args+=(--also "$d"); done
+          python3 check/unread_lean.py --goal goal "${args[@]}"
+
       - name: Judge the answers that need it
-        # An answer judged before is carried over while nothing it rests on has changed. One for which the
-        # statements only grew at their ends was built by the step above, and is not built a second time.
+        # An answer judged before is carried over while nothing it rests on has changed, and so is one for which
+        # only statement files changed that it does not import. One for which the statements only grew at their
+        # ends was built by the step above, and is not built a second time.
         run: python3 check/selfcheck_changed.py "$RUNNER_TEMP/selfcheck-state.json" $SELFCHECK_ALL --shard "$SHARD/$SHARDS" --goal goal --built "$RUNNER_TEMP/built.txt"
 
       - name: Keep what was judged, for the next run

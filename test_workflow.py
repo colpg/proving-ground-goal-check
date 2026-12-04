@@ -8,7 +8,9 @@
   - the step that builds comes before the step that judges, and the list of what was built is written by the build
     step alone, after the build, outside the goal's directory;
   - the judging step is given that list, and the list of what earlier runs judged keeps the names a goal's own
-    workflow used (so a goal that moves here carries its list over)."""
+    workflow used (so a goal that moves here carries its list over);
+  - the list of what earlier runs judged is fetched before the build list is written, the build list is given it,
+    and a run that is to judge everything says so to the build list and to the judging step alike."""
 import os, re, sys
 import yaml
 
@@ -41,5 +43,11 @@ same("  outside the goal's directory", '"$RUNNER_TEMP/built.txt"' in b, True)
 same("the judging step is given that list", '--built "$RUNNER_TEMP/built.txt"' in run[judge]["run"], True)
 n = next(s for s in run if s.get("id") == "names")["run"]
 same("the list of earlier judgements keeps a goal's old names", ('part="part${SHARD}of${SHARDS}-"' in n, 'key=selfcheck-state-${REF_NAME}-${part}${RUN}' in n, 'base=selfcheck-state-${BASE_REF}-${part}' in n), (True, True, True))
+# The build list leaves out the answers that the run will carry over, so it has to know what earlier runs judged.
+targets = next(i for i, n in enumerate(names) if str(n).startswith("What this part builds")); restore = next(i for i, x in enumerate(run) if x.get("id") == "state")
+same("the list of earlier judgements is fetched before the build list is written, and that before the build", restore < targets < build, True)
+t = run[targets]["run"]
+same("  and the build list is given that list, and --all when the whole goal is to be judged", ('--targets "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/selfcheck-state.json"' in t, "$SELFCHECK_ALL" in t), (True, True))
+same("  and the judging step is given --all by the same variable", "$SELFCHECK_ALL" in run[judge]["run"], True)
 same("the goal is fetched without its credentials", [s["with"].get("persist-credentials") for s in run if str(s.get("uses", "")).startswith("actions/checkout@")], [False, False])
 print("%d wrong" % wrong); sys.exit(1 if wrong else 0)

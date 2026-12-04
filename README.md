@@ -38,15 +38,22 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
 
 ## What a run does
 
-1. **Says what this part builds** (`selfcheck_changed.py --targets`): the challenges, the answers of this part's
-   jobs, and this part's share of the files under `Proofs/` and `Cuts/` that no job reaches. Over all parts
-   everything is built that a build of the whole goal builds, and each answer by one part only.
-2. **Builds that, inside the sandbox.** Only when the build ended well is the list of what was built written, to a
+1. **Fetches the list of what earlier runs judged.** It lies outside the goal's directory, in a place the sandbox
+   hides from a build.
+2. **Says what this part builds** (`selfcheck_changed.py --targets`, given that list): the challenges, this part's
+   share of the files under `Proofs/` and `Cuts/` that no job reaches, and the answers of this part's jobs **that
+   the run will not carry over**. An answer judged before, with every file it is built from unchanged, is not
+   built again: a build would show nothing that is not known. Each answer is built by one part only.
+3. **Builds that, inside the sandbox.** Only when the build ended well is the list of what was built written, to a
    place outside the goal's directory, where no build can write.
-3. **Refuses a Lean file of the library that no step compiles** (`unread_lean.py`).
-4. **Judges the answers that need it** (`selfcheck_changed.py`). There are three cases, and the file's own text
+4. **Refuses a Lean file of the library that no step compiles** (`unread_lean.py`).
+5. **Judges the answers that need it** (`selfcheck_changed.py`). There are four cases, and the file's own text
    says exactly when each holds:
    - *carried over*: the answer was accepted before, and nothing it could depend on has changed;
+   - *carried over, though statement files changed*: none of the files that changed is one the answer's challenge
+     or the answer imports, directly or through others. This is the case of a goal whose cuts bring their
+     statements in modules of their own: a new cut then costs the answers that were there nothing. The imports are
+     read from the files' text, and read widely; where they cannot be told for certain the case does not apply;
    - *built, not judged again*: the one thing that changed is that statements were added at the end of a file, or
      in a new file. Every statement the answer rests on is where it was, byte for byte. The build in step 2 has
      shown that it still builds; it is not built a second time;
@@ -59,12 +66,19 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
   moves here keeps the list of what was judged. `test_shared.py` compares the two, line for line.
 - **Each part builds its own answers only.** Before, every part built every answer and then built its own again.
   On a goal with 121 answers in four parts a change that only added statements took 58 minutes.
+- **An answer that will be carried over is not built.** Before, each part built all its answers and then looked at
+  what earlier runs had judged. On a goal with 121 answers in four parts, a run in which every answer was carried
+  over took 12 minutes, nearly all of it that build.
 - **A goal with no answer yet** has nothing to judge, and that is no failure. Answers found by no job while there
   are files under `Proofs/` or `Cuts/` still is one.
 
 ## What it does not show
 
 - That a statement says what its source says. That is a reading, by a person or an agent.
+- For an answer that was *carried over, though statement files changed*: nothing is run at all. That rests on the
+  reading of the imports, which is why it reads more than Lean does and gives up where it is not sure. A closing
+  proof imports its cut's implication under `Cuts/`, which is in no key: the list notes those files too, and the
+  case applies only while each is what was noted.
 - For an answer that was *built, not judged again*: the judge's own comparison, its look at the axioms and the five
   other kernels are not repeated. They looked at the same statement and the same answer before. A goal that takes
   in another's text must still read that text. The weekly full run repeats everything.
@@ -75,7 +89,12 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
 `python3 test_selfcheck_changed.py <a goal with answers>` and `python3 test_shared.py <a goal with answers> <a goal
 without>` replace the calls of `tools/build.sh` by a stand-in and run no Lean. The second one fails on each of four
 altered copies of the tool: one that believes the list of built modules for answers it does not name, one that
-lets that list stand in for the judge, one that drops the files no job reaches, and one with another key.
+lets that list stand in for the judge, one that drops the files no job reaches, and one with another key. For the
+case of statement files that an answer does not import, the two together fail on each of fourteen more: copies that
+let a changed statements file or a changed implication pass, that do not follow imports, that read less than is written (a name in French quotes, an
+`import` that names no module, a module with no file, a lake file that moves a library, the name behind
+`import all`, a second `import` on a line), that build too much or too little, and that let `--all` or a changed
+answer through.
 `python3 test_workflow.py` reads the workflow's text. The workflow `tests` runs all three on two public goals at
 fixed commits.
 
