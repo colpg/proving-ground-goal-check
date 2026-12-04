@@ -31,6 +31,7 @@ jobs:
 | `full` | Judge every answer again, whatever earlier runs judged. A goal does this once a week. |
 | `timeout_minutes` | The time limit of each job. Default 60. |
 | `also` | Directories of the library that a step of the goal's own builds; the check for unread files leaves them out. |
+| `mathlib` | The goal depends on Mathlib: it is fetched at the revision the goal pins, with its build cache, before anything of the goal is built. Default false. |
 
 The goal's own files that take part stay in the goal: `tools/build.sh`, which is the sandbox, and
 `tools/make_challenges.py`, which writes the challenges and the list of jobs. The Lean release is the one the goal's

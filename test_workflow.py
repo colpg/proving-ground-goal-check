@@ -10,7 +10,9 @@
   - the judging step is given that list, and the list of what earlier runs judged keeps the names a goal's own
     workflow used (so a goal that moves here carries its list over);
   - the list of what earlier runs judged is fetched before the build list is written, the build list is given it,
-    and a run that is to judge everything says so to the build list and to the judging step alike."""
+    and a run that is to judge everything says so to the build list and to the judging step alike;
+  - Mathlib is fetched only for a goal that asks for it, before anything of the goal is built, and the steps that
+    fetch from the network have time limits of their own."""
 import os, re, sys
 import yaml
 
@@ -49,5 +51,10 @@ same("the list of earlier judgements is fetched before the build list is written
 t = run[targets]["run"]
 same("  and the build list is given that list, and --all when the whole goal is to be judged", ('--targets "$RUNNER_TEMP/targets.txt" "$RUNNER_TEMP/selfcheck-state.json"' in t, "$SELFCHECK_ALL" in t), (True, True))
 same("  and the judging step is given --all by the same variable", "$SELFCHECK_ALL" in run[judge]["run"], True)
+m = next(s for s in run if str(s.get("name", "")).startswith("Fetch Mathlib")); mi = run.index(m); inst = next(s for s in run if str(s.get("name", "")).startswith("Install the Lean release"))
+same("Mathlib is fetched only for a goal that asks for it, in the goal's directory, before the build, and it checks that the pins did not move",
+     (m.get("if"), m.get("working-directory"), mi < build, "git diff --exit-code lake-manifest.json" in m["run"], w[True if True in w else "on"]["workflow_call"]["inputs"]["mathlib"]["default"]),
+     ("${{ inputs.mathlib }}", "goal", True, True, False))
+same("the steps that fetch from the network have time limits of their own", (isinstance(inst.get("timeout-minutes"), int) and inst["timeout-minutes"] <= 15, isinstance(m.get("timeout-minutes"), int), "--max-time" in inst["run"]), (True, True, True))
 same("the goal is fetched without its credentials", [s["with"].get("persist-credentials") for s in run if str(s.get("uses", "")).startswith("actions/checkout@")], [False, False])
 print("%d wrong" % wrong); sys.exit(1 if wrong else 0)

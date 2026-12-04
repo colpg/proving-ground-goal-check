@@ -40,6 +40,11 @@ on:
         required: false
         type: string
         default: ""
+      mathlib:
+        description: The goal depends on Mathlib. It is then fetched at the revision the goal pins, with its build cache, before anything of the goal is built.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -92,6 +97,9 @@ jobs:
           persist-credentials: false
 
       - name: Install the Lean release the goal names, and the sandbox tool
+        # A limit of its own: on 2026-12-04 one machine stood in this step for an hour and three quarters, until
+        # the run was cancelled by hand. A machine that hangs here now fails in minutes, and the part can be run again.
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           spec="$(tr -d '[:space:]' < goal/lean-toolchain)"; version="${spec##*:}"; version="${version#v}"
@@ -99,7 +107,7 @@ jobs:
           # The archive is compared with the SHA-256 this repository holds for that release, and no other release is installed.
           want="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], {}).get("linux_x86_64_sha256", ""))' check/lean-releases.json "$version")"
           [ -n "$want" ] || { echo "Lean $version is not in lean-releases.json of the check"; exit 2; }
-          curl -sSfL "https://github.com/leanprover/lean4/releases/download/v${version}/lean-${version}-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          curl -sSfL --retry 2 --max-time 300 "https://github.com/leanprover/lean4/releases/download/v${version}/lean-${version}-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
           echo "${want}  $RUNNER_TEMP/lean.tar.zst" | sha256sum -c -
           # Outside the home directory: the judge's sandbox hides home directories.
           sudo mkdir -p /opt/lean
@@ -121,6 +129,21 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           if probe; then echo "the sandbox starts only with the system-wide setting relaxed"; exit 0; fi
           echo "the sandbox cannot start on this machine"; exit 1
+
+      - name: Fetch Mathlib at the pinned revision, with its build cache
+        # Only for a goal that says it depends on Mathlib. The one step that runs a dependency's code with the
+        # network. It runs before anything of the goal is built, on a machine that is thrown away.
+        if: ${{ inputs.mathlib }}
+        timeout-minutes: 30
+        working-directory: goal
+        run: |
+          set -euo pipefail
+          lake exe cache get
+          # The cache as fetched lacks a few small hash files. Lake writes them the first time it looks at the
+          # modules they belong to, and inside the sandbox, where Mathlib is read-only, it cannot: an answer
+          # that imports all of Mathlib then fails to build there. So lake looks at all of Mathlib once, here.
+          lake build Mathlib
+          git diff --exit-code lake-manifest.json || { echo "fetching changed the pins"; exit 1; }
 
       - name: Check that the build's sandbox is in force
         run: bash goal/tools/build.sh --check-sandbox
