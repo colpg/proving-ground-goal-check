@@ -68,7 +68,8 @@ The goal's own files that take part stay in the goal: `tools/build.sh`, which is
   On a goal with 121 answers in four parts a change that only added statements took 58 minutes.
 - **An answer that will be carried over is not built.** Before, each part built all its answers and then looked at
   what earlier runs had judged. On a goal with 121 answers in four parts, a run in which every answer was carried
-  over took 12 minutes, nearly all of it that build.
+  over took 13 minutes 55 seconds, nearly all of it that build. The same run without it took 1 minute 41 seconds
+  ([the goal's pull request](https://github.com/colpg/proving-ground-sorting-networks/pull/11) has both).
 - **A goal with no answer yet** has nothing to judge, and that is no failure. Answers found by no job while there
   are files under `Proofs/` or `Cuts/` still is one.
 
