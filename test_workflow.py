@@ -56,5 +56,11 @@ same("Mathlib is fetched only for a goal that asks for it, in the goal's directo
      (m.get("if"), m.get("working-directory"), mi < build, "git diff --exit-code lake-manifest.json" in m["run"], w[True if True in w else "on"]["workflow_call"]["inputs"]["mathlib"]["default"]),
      ("${{ inputs.mathlib }}", "goal", True, True, False))
 same("the steps that fetch from the network have time limits of their own", (isinstance(inst.get("timeout-minutes"), int) and inst["timeout-minutes"] <= 15, isinstance(m.get("timeout-minutes"), int), "--max-time" in inst["run"]), (True, True, True))
+led = next(s for s in run if str(s.get("name", "")).startswith("Fetch Proving Ground's public ledger")); li = run.index(led)
+same("the ledger is fetched only when asked for, with a time limit, before the build list is written, and both calls of the tool are given it",
+     (led.get("if"), isinstance(led.get("timeout-minutes"), int) and led["timeout-minutes"] <= 10, restore < li < targets, '--ledger "$RUNNER_TEMP/ledger.json"' in t, '--ledger "$RUNNER_TEMP/ledger.json"' in run[judge]["run"],
+      w[True if True in w else "on"]["workflow_call"]["inputs"]["ledger"]["default"]),
+     ("${{ inputs.ledger }}", True, True, True, True, True))
+same("the goal is fetched with its history, which the comparison with an earlier commit needs", [s["with"].get("fetch-depth") for s in run if str(s.get("uses", "")).startswith("actions/checkout@") and s["with"].get("path") == "goal"], [0])
 same("the goal is fetched without its credentials", [s["with"].get("persist-credentials") for s in run if str(s.get("uses", "")).startswith("actions/checkout@")], [False, False])
 print("%d wrong" % wrong); sys.exit(1 if wrong else 0)

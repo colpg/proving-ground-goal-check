@@ -59,6 +59,102 @@ def case(what, want, got):
 
 
 N = run()[4]; os.remove(state)
+
+# ---- the public ledger: an answer that Proving Ground's judge accepted is not judged a second time ------------------
+# A ledger is made here, with a true chain, that says each answer of the clone was accepted at the clone's present
+# commit. Each case starts with no list of earlier runs, so that only the ledger can spare an answer its judgement.
+import hashlib, copy
+sha = lambda b: hashlib.sha256(b).hexdigest()
+head = lambda: git("rev-parse", "HEAD").stdout.decode().strip()
+jobs = json.load(open(os.path.join(repo, "judge_jobs.json"), encoding="utf-8")); assert len(jobs) == N
+ledger_file = os.path.join(work, "ledger.json")
+
+
+def entries(commit):
+    out = []
+    for j in jobs:
+        m = re.fullmatch(r"(proof of|implication of cut) ([A-Za-z0-9_']+)", j["label"])
+        if not m: continue          # a second proof, a refutation: the ledger case does not cover those, and they are judged
+        b = {"outcome": "accepted", "goal_commit": commit, "answer_sha256": sha(open(os.path.join(repo, j["solution_module"].replace(".", "/") + ".lean"), "rb").read())}
+        b.update({"answer_kind": "proof", "problem": m.group(2)} if m.group(1) == "proof of" else {"answer_kind": "cut", "cut": m.group(2), "problem": "the_parent"})
+        out.append(b)
+    return out
+
+
+def write_ledger(bodies, spoil=None):
+    items, prev = [], ""
+    for n, b in enumerate(bodies, 1):
+        body = json.dumps(b, sort_keys=True); h = sha((prev + body).encode()); items.append({"seq": n, "prev_hash": prev or None, "hash": h, "body": body}); prev = h
+    if spoil: spoil(items)
+    json.dump({"items": items}, open(ledger_file, "w"))
+
+
+def fresh(*flags):
+    if os.path.exists(state): os.remove(state)
+    return run("--ledger", ledger_file, *flags)
+
+
+C0 = head(); good = entries(C0); write_ledger(good)
+K = len(good); U = N - K; assert K >= 2, "the goal has fewer than two answers that the ledger case covers"
+print("     (%d of the %d answers are of a kind the ledger case covers; the other %d are judged in every case below)" % (K, N, U))
+led = lambda judged, built, carried: (0, judged + U, built - (U if built else 0), carried - (U if carried and not built else 0))          # what is wanted, given that U answers are always judged
+case("THE LEDGER says every answer was accepted at this commit: none is judged, none is built", led(0, 0, N), fresh())
+case("  and the control, the same with no ledger: every answer is judged", (0, N, 0, 0), (lambda: (os.remove(state), run())[1])())
+case("  --all with the ledger: every answer is judged", (0, N, 0, 0), fresh("--all"))
+bad = copy.deepcopy(good); bad[0]["outcome"] = "rejected"; write_ledger(bad)
+case("an entry that says REJECTED spares nothing: that answer is judged", led(1, 0, N - 1), fresh())
+bad = copy.deepcopy(good) + [dict(good[0], outcome="rejected")]; write_ledger(bad)
+case("an entry that says accepted, with A LATER ONE FOR THE SAME BYTES THAT SAYS REJECTED, spares nothing", led(1, 0, N - 1), fresh())
+bad = [dict(good[0], outcome="rejected")] + copy.deepcopy(good); write_ledger(bad)
+case("  and the control: rejected first and accepted later, it is spared", led(0, 0, N), fresh())
+bad = copy.deepcopy(good); bad[0]["problem" if bad[0]["answer_kind"] == "proof" else "cut"] = "another_one"; write_ledger(bad)
+case("an entry for ANOTHER PROBLEM with the same bytes spares nothing: that answer is judged", led(1, 0, N - 1), fresh())
+bad = copy.deepcopy(good); bad[0]["goal_commit"] = "0123456789abcdef0123456789abcdef01234567"; write_ledger(bad)
+case("an entry that names A COMMIT THIS REPOSITORY DOES NOT HAVE spares nothing", led(1, 0, N - 1), fresh())
+# a commit that the clone does hold, with the very same files, which is no ancestor of the commit being checked
+aside = git("commit-tree", "HEAD^{tree}", "-m", "the same files, outside this history").stdout.decode().strip()
+bad = copy.deepcopy(good); bad[0]["goal_commit"] = aside; write_ledger(bad)
+case("an entry that names A COMMIT OUTSIDE THIS HISTORY spares nothing, though its files are the same", led(1, 0, N - 1), fresh())
+bad = copy.deepcopy(good); bad[0]["answer_sha256"] = "0" * 64; write_ledger(bad)
+case("an entry that names OTHER BYTES spares nothing", led(1, 0, N - 1), fresh())
+write_ledger(good, spoil=lambda items: items[len(items) // 2].update(body=items[len(items) // 2]["body"] + " "))
+case("A LEDGER WHOSE CHAIN DOES NOT HOLD is not used at all: every answer is judged", (0, N, 0, 0), fresh())
+write_ledger(good, spoil=lambda items: items.pop(0))
+case("A LEDGER THAT DOES NOT BEGIN AT ITS FIRST ENTRY is not used at all", (0, N, 0, 0), fresh())
+write_ledger(good)
+# what the verdict rested on, changed after the commit the ledger names
+tc = os.path.join(repo, "lean-toolchain"); was_tc = open(tc).read(); open(tc, "w").write(was_tc.strip() + "-other\n"); git("commit", "-qam", "another toolchain")
+case("THE TOOLCHAIN CHANGED since the commit the ledger names: every answer is judged", (0, N, 0, 0), fresh())
+open(tc, "w").write(was_tc); git("commit", "-qam", "the toolchain as it was")
+case("  and with the toolchain as it was, the ledger spares them again", led(0, 0, N), fresh())
+gt = os.path.join(repo, "proving-ground", "goal.toml"); was_gt = open(gt, encoding="utf-8").read(); ax = re.search(r'^permitted_axioms = \[(.*)\]$', was_gt, re.M)
+assert ax and ax.group(1).count(",") >= 1, "the goal's description names fewer than two permitted axioms: that case cannot be run here"
+open(gt, "w", encoding="utf-8").write(was_gt.replace(ax.group(0), "permitted_axioms = [%s]" % ax.group(1).rsplit(",", 1)[0]))
+subprocess.run([sys.executable, os.path.join("tools", "make_challenges.py")], cwd=repo, check=True, capture_output=True); git("add", "-A"); git("commit", "-qm", "one axiom fewer is permitted")
+case("THE GOAL PERMITS FEWER AXIOMS than at the commit the ledger names: every answer is judged", (0, N, 0, 0), fresh())
+git("reset", "-q", "--hard", "HEAD~1")
+case("  and with the axioms as they were, the ledger spares them again", led(0, 0, N), fresh())
+append(stm, "\n-- a statement added at the end, after the ledger's commit\n"); git("commit", "-qam", "appended after the ledger's commit")
+case("THE STATEMENTS GREW since the commit the ledger names: every answer is built again, none judged", led(0, N, 0), fresh())
+git("reset", "-q", "--hard", "HEAD~1")
+data0 = open(stm, "rb").read(); mid0 = len(data0) // 2; open(stm, "wb").write(data0[:mid0] + b" " + data0[mid0:]); git("commit", "-qam", "a byte in the middle, after the ledger's commit")
+case("A BYTE CHANGED IN THE MIDDLE of a statements file since then: every answer is judged", (0, N, 0, 0), fresh())
+git("reset", "-q", "--hard", "HEAD~1")
+append(os.path.join(repo, "Proofs", answers[0]), "\n-- the answer changed after the ledger's commit\n"); git("commit", "-qam", "an answer changed after the ledger's commit")
+# exactly the changed answer and the answers that import it, directly or through others, are judged: no more, no fewer
+imports = {j["solution_module"]: set(re.findall(r"^import\s+(Proofs\.[A-Za-z0-9_.']+)", open(os.path.join(repo, j["solution_module"].replace(".", "/") + ".lean"), encoding="utf-8").read(), re.M)) for j in jobs}
+hit = {"Proofs." + answers[0][:-5]}
+while True:
+    more = {m for m, deps in imports.items() if deps & hit} - hit
+    if not more: break
+    hit |= more
+covered = lambda j: bool(re.fullmatch(r"(proof of|implication of cut) ([A-Za-z0-9_']+)", j["label"]))
+want = sum(1 for j in jobs if j["solution_module"] in hit or not covered(j))          # every job the change reaches, and every job of a kind the ledger case does not cover
+got = fresh(); assert got[:4] == (0, want, 0, N - want), (got, want); done.append("ledger answer"); print("ok   AN ANSWER CHANGED since then: it and the %d that import it are judged, the others spared: %d judged, %d carried" % (want - 1, got[1], got[3]))
+git("reset", "-q", "--hard", "HEAD~1")
+case("  and back at that commit the ledger spares them all, and writes them into the list", led(0, 0, N), fresh())
+case("  after which the list alone carries them, with no ledger", (0, 0, 0, N), run())
+os.remove(state)
 case("no list yet: everything is judged", (0, N, 0, 0), run())
 case("nothing changed: everything is carried over", (0, 0, 0, N), run())
 append(stm, "\n-- a statement added at the end\n"); git("commit", "-qam", "appended")
